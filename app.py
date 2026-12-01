@@ -423,11 +423,12 @@ def mask_es_efectivo(df):
 
 def calcular_saldo_debito(df_flujo):
     """Saldo en la tarjeta de débito con una sola regla para toda la app:
-    ingresos que llegan al banco − egresos pagados con débito − retiros de cajero.
-    'Ajuste de Efectivo' es dinero en la cartera, no en el banco, así que no entra aquí."""
+    ingresos − egresos pagados con débito − retiros de cajero.
+    Es la misma regla con la que el usuario cuadra contra su banco (las diferencias
+    las corrige registrando un egreso 'Ajuste'), por eso incluye todos los ingresos."""
     if df_flujo.empty:
         return 0.0
-    ingresos_banco = df_flujo[(df_flujo['tipo'] == 'Ingreso') & (df_flujo['categoria'] != 'Ajuste de Efectivo')]['monto'].sum()
+    ingresos_banco = df_flujo[df_flujo['tipo'] == 'Ingreso']['monto'].sum()
     egresos_debito = df_flujo[(df_flujo['tipo'] == 'Egreso') & ~mask_es_efectivo(df_flujo)]['monto'].sum()
     retiros = df_flujo[df_flujo['tipo'] == 'Retiro']['monto'].sum()
     return float(ingresos_banco - egresos_debito - retiros)
@@ -780,7 +781,7 @@ with tab_flujo:
 
             with col_graf_flujo1:
                 st.markdown("#### 🛒 Desglose de Gastos por Categoría")
-                df_egresos = df_flujo[df_flujo['tipo'] == 'Egreso']
+                df_egresos = df_flujo[(df_flujo['tipo'] == 'Egreso')]
                 if not df_egresos.empty:
                     gastos_cat = df_egresos.groupby('categoria')['monto'].sum().reset_index()
                     fig_cat = px.bar(
