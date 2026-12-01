@@ -95,6 +95,15 @@ def validar_usuario_db(username, password):
             )
             user = cur.fetchone()
             if user and verificar_password(password, user[2]):
+                # Migración automática: si el hash guardado no es bcrypt (texto plano o SHA-256
+                # heredado), se reemplaza por bcrypt en este inicio de sesión exitoso.
+                hash_guardado = (user[2] or "").strip()
+                if not (hash_guardado.startswith("$2a$") or hash_guardado.startswith("$2b$")):
+                    cur.execute(
+                        "UPDATE usuarios SET password_hash = %s WHERE id = %s",
+                        (generar_hash_password(password), user[0])
+                    )
+                    conn.commit()
                 return (user[0], user[1])
             return None
     except Exception as e:
@@ -121,6 +130,7 @@ def registrar_usuario_db(username, password, nombre):
         )
         conn.commit()
         cur.close()
+        obtener_movimientos.clear()
         return True, "¡Cuenta creada con éxito! Ahora puedes iniciar sesión."
     except Exception as e:
         if conn: conn.rollback()
@@ -286,7 +296,10 @@ def fmt_monto(valor):
 # =============================================================================
 # 4. CAPA DE BASE DE DATOS (CRUD MOVIMIENTOS)
 # =============================================================================
+@st.cache_data(ttl=60, show_spinner=False)
 def obtener_movimientos(user_id):
+    """Movimientos del usuario. Se guarda en caché 60 s para no consultar la BD
+    una vez por pestaña; cualquier alta, edición o borrado limpia la caché."""
     conn = None
     try:
         conn = get_connection()
@@ -314,6 +327,7 @@ def guardar_movimiento(tipo, monto, categoria, descripcion, fecha, user_id):
         )
         conn.commit()
         cur.close()
+        obtener_movimientos.clear()
         return True
     except Exception as e:
         if conn: conn.rollback()
@@ -332,6 +346,7 @@ def eliminar_movimiento(id_mov, user_id):
                 (id_mov, user_id)
             )
             conn.commit()
+            obtener_movimientos.clear()
             return True
     except Exception as e:
         if conn:
@@ -355,6 +370,7 @@ def actualizar_movimiento(id_movimiento, tipo, monto, categoria, descripcion, fe
         cur.execute(query, (tipo, monto, categoria, descripcion, fecha, user_id, id_movimiento, user_id))
         conn.commit()
         cur.close()
+        obtener_movimientos.clear()
         return True
     except Exception as e:
         if conn: conn.rollback()
@@ -364,6 +380,101 @@ def actualizar_movimiento(id_movimiento, tipo, monto, categoria, descripcion, fe
         if conn: conn.close()
 
 actualizar_movimiento_db = actualizar_movimiento
+
+# =============================================================================
+# 4.1 CATÁLOGOS Y REGLAS DE NEGOCIO COMPARTIDAS
+# =============================================================================
+# Una sola fuente de verdad para categorías: se usa al registrar y al editar,
+# así ya no se cuelan variantes como "Alimentacion" u "Otro Egreso".
+CATEGORIAS = {
+    "Ingreso": ["Nómina / Sueldo Quincenal", "Retiro de Inversión a Débito", "Ventas / Ingresos Extra",
+                "Otros Ingresos", "Ajuste de Efectivo"],
+    "Retiro": ["Retiro de Cajero (Débito ➔ Efectivo)", "Traspaso entre Cuentas"],
+    "Egreso": ["Pago TDC (Tarjeta de Crédito)", "Aportación a Inversión (Enviado a CETES/Fintual)",
+               "Alimentación / Súper", "Vivienda / Servicios", "Transporte / Gasolina",
+               "Salud / Gastos Médicos", "Ocio / Entretenimiento", "Suscripciones", "Otros Egresos"],
+}
+TIPOS_MOVIMIENTO = ["Egreso", "Ingreso", "Retiro", "Inversion"]
+PREFIJO_EFECTIVO = "[💵 Efectivo]"
+
+
+def opciones_categoria(tipo, categoria_actual=None):
+    """Categorías válidas para un tipo. Si el registro trae una categoría vieja que ya no
+    existe en el catálogo, se muestra al final para poder corregirla."""
+    if tipo == "Inversion":
+        opciones = [f"Inversión - {p}" for p in PLATAFORMAS_INVERSION]
+    else:
+        opciones = list(CATEGORIAS.get(tipo, CATEGORIAS["Egreso"]))
+    if categoria_actual and categoria_actual not in opciones:
+        opciones.append(categoria_actual)
+    return opciones
+
+
+def mask_es_inversion(df):
+    """Fotos de saldo / movimientos del portafolio. Solo el tipo 'Inversion' cuenta:
+    un Egreso 'Aportación a Inversión' es dinero que SALE del débito y debe restarse del flujo."""
+    return df['tipo'].astype(str).str.lower().eq('inversion')
+
+
+def mask_es_efectivo(df):
+    """Movimientos pagados en efectivo: la app siempre antepone '[💵 Efectivo]' a la descripción."""
+    return df['descripcion'].astype(str).str.startswith(PREFIJO_EFECTIVO)
+
+
+def calcular_saldo_debito(df_flujo):
+    """Saldo en la tarjeta de débito con una sola regla para toda la app:
+    ingresos que llegan al banco − egresos pagados con débito − retiros de cajero.
+    'Ajuste de Efectivo' es dinero en la cartera, no en el banco, así que no entra aquí."""
+    if df_flujo.empty:
+        return 0.0
+    ingresos_banco = df_flujo[(df_flujo['tipo'] == 'Ingreso') & (df_flujo['categoria'] != 'Ajuste de Efectivo')]['monto'].sum()
+    egresos_debito = df_flujo[(df_flujo['tipo'] == 'Egreso') & ~mask_es_efectivo(df_flujo)]['monto'].sum()
+    retiros = df_flujo[df_flujo['tipo'] == 'Retiro']['monto'].sum()
+    return float(ingresos_banco - egresos_debito - retiros)
+
+
+PLATAFORMAS_INVERSION = ["Nu (Cajita)", "CETES Directo", "Finsus", "Fintual", "Mercado Pago / Fondo",
+                         "GBM / Acciones", "Fondo de Emergencia", "Otra Plataforma"]
+
+
+def calcular_portafolio(df_raw):
+    """Saldo actual por plataforma recorriendo su historial en orden:
+    'Actualización de Saldo Total' reemplaza el saldo, 'Aportación Directa' suma y
+    'Retiro Parcial/Total' resta. La tasa es la última distinta de cero registrada."""
+    columnas = ["Plataforma", "Saldo Actual", "Tasa Anual (%)", "Ganancia Est. / Mes", "Última Fecha"]
+    df_inv = df_raw[mask_es_inversion(df_raw)].copy()
+    if df_inv.empty:
+        return pd.DataFrame(columns=columnas)
+
+    df_inv['fecha_dt'] = pd.to_datetime(df_inv['fecha'])
+    df_inv['Plataforma'] = (df_inv['categoria'].astype(str)
+                            .str.replace("Inversión - ", "", regex=False)
+                            .str.replace("Inversion - ", "", regex=False).str.strip())
+    df_inv['tasa'] = pd.to_numeric(df_inv['descripcion'].astype(str).str.extract(r"Tasa:\s*([\d\.]+)%")[0], errors='coerce').fillna(0.0)
+    df_inv = df_inv.sort_values(by=['Plataforma', 'fecha_dt', 'id'])
+
+    filas = []
+    for plat, grupo in df_inv.groupby('Plataforma'):
+        saldo, tasa = 0.0, 0.0
+        for _, reg in grupo.iterrows():
+            desc = str(reg['descripcion'])
+            monto = float(reg['monto'])
+            if "Aportación Directa" in desc:
+                saldo += monto
+            elif "Retiro Parcial/Total" in desc:
+                saldo = max(0.0, saldo - monto)
+            else:
+                saldo = monto
+            if reg['tasa'] > 0:
+                tasa = float(reg['tasa'])
+        filas.append({
+            "Plataforma": plat,
+            "Saldo Actual": saldo,
+            "Tasa Anual (%)": tasa,
+            "Ganancia Est. / Mes": saldo * (tasa / 100) / 12,
+            "Última Fecha": grupo['fecha_dt'].max().date(),
+        })
+    return pd.DataFrame(filas, columns=columnas)
 
 # =============================================================================
 # 5. ESTRUCTURA PRINCIPAL DEL DASHBOARD (PESTAÑAS)
@@ -390,61 +501,27 @@ with tab_kpis:
     if not df_raw_kpi.empty:
         df_raw_kpi['fecha_dt'] = pd.to_datetime(df_raw_kpi['fecha'])
         
-        plataformas_conocidas = ["fintual", "cetes", "nu", "finsus", "mercado pago", "gbm", "emergencia"]
-        mask_inv = (
-            df_raw_kpi['categoria'].str.contains("inversi", case=False, na=False) |
-            df_raw_kpi['tipo'].str.contains("inversi", case=False, na=False) |
-            df_raw_kpi['categoria'].str.lower().str.contains('|'.join(plataformas_conocidas), na=False)
-        )
-        
-        df_inv = df_raw_kpi[mask_inv].copy()
-        
-        total_inversiones = 0.0
-        rendimiento_mensual_est = 0.0
-
-        if not df_inv.empty:
-            def extraer_plat_tasa(row):
-                cat, desc = str(row['categoria']), str(row['descripcion'])
-                plat = cat.replace("Inversión - ", "").replace("Inversion - ", "").strip() if "Inversión - " in cat or "Inversion - " in cat else "General"
-                tasa = 0.0
-                m = re.search(r"Tasa:\s*([\d\.]+)%", desc)
-                if m:
-                    try: tasa = float(m.group(1))
-                    except: pass
-                return pd.Series([plat, tasa], index=['Plataforma', 'Tasa (%)'])
-
-            df_inv[['Plataforma', 'Tasa (%)']] = df_inv.apply(extraer_plat_tasa, axis=1)
-            df_inv = df_inv.sort_values(by=['Plataforma', 'fecha_dt', 'id'])
-
-            for plat, group in df_inv.groupby('Plataforma'):
-                reg = group.iloc[-1]
-                s = reg['monto']
-                t = reg['Tasa (%)']
-                total_inversiones += s
-                rendimiento_mensual_est += (s * (t / 100)) / 12
+        # --- PORTAFOLIO (aportaciones suman, retiros restan, actualizaciones reemplazan) ---
+        mask_inv = mask_es_inversion(df_raw_kpi)
+        df_portafolio_kpi = calcular_portafolio(df_raw_kpi)
+        total_inversiones = float(df_portafolio_kpi['Saldo Actual'].sum()) if not df_portafolio_kpi.empty else 0.0
+        rendimiento_mensual_est = float(df_portafolio_kpi['Ganancia Est. / Mes'].sum()) if not df_portafolio_kpi.empty else 0.0
 
         df_flujo_kpi = df_raw_kpi[~mask_inv].copy()
+        es_efectivo_kpi = mask_es_efectivo(df_flujo_kpi)
 
         # --- CÁLCULOS HISTÓRICOS ---
         mask_nomina_hist = (df_flujo_kpi['tipo'] == 'Ingreso') & (df_flujo_kpi['categoria'].str.contains("Nómina", case=False, na=False))
         total_nomina_historica = df_flujo_kpi[mask_nomina_hist]['monto'].sum()
 
-        mask_ingresos_tot = df_flujo_kpi['tipo'] == 'Ingreso'
-        ingresos_totales_historicos = df_flujo_kpi[mask_ingresos_tot]['monto'].sum()
-
-        mask_gastos_debito_hist = (df_flujo_kpi['tipo'] == 'Egreso') & (~df_flujo_kpi['descripcion'].str.contains("Efectivo", case=False, na=False))
-        gastos_debito_historicos = df_flujo_kpi[mask_gastos_debito_hist]['monto'].sum()
-
-        mask_gastos_efectivo_hist = (df_flujo_kpi['tipo'] == 'Egreso') & (df_flujo_kpi['descripcion'].str.contains("Efectivo", case=False, na=False))
-        gastos_efectivo_historicos = df_flujo_kpi[mask_gastos_efectivo_hist]['monto'].sum()
-
+        gastos_debito_historicos = df_flujo_kpi[(df_flujo_kpi['tipo'] == 'Egreso') & ~es_efectivo_kpi]['monto'].sum()
+        gastos_efectivo_historicos = df_flujo_kpi[(df_flujo_kpi['tipo'] == 'Egreso') & es_efectivo_kpi]['monto'].sum()
         total_gastos_historicos = gastos_debito_historicos + gastos_efectivo_historicos
 
-        retiros_cajero = df_flujo_kpi[df_flujo_kpi['tipo'] == 'Retiro']['monto'].sum()
-        saldo_debito = ingresos_totales_historicos - gastos_debito_historicos - retiros_cajero
+        saldo_debito = calcular_saldo_debito(df_flujo_kpi)
 
-        mask_entradas_ef = (df_raw_kpi['tipo'] == 'Retiro') | (df_raw_kpi['categoria'] == 'Ajuste de Efectivo')
-        tot_retirado = df_raw_kpi[mask_entradas_ef]['monto'].sum()
+        mask_entradas_ef = (df_flujo_kpi['tipo'] == 'Retiro') | (df_flujo_kpi['categoria'] == 'Ajuste de Efectivo')
+        tot_retirado = df_flujo_kpi[mask_entradas_ef]['monto'].sum()
         saldo_efectivo = tot_retirado - gastos_efectivo_historicos
 
         liquidez_inmediata = saldo_debito + saldo_efectivo
@@ -458,11 +535,8 @@ with tab_kpis:
             ult_nom = df_nominas_kpi.iloc[0]
             ini_q = pd.Timestamp(ult_nom['fecha_dt'])
             monto_nom = float(ult_nom['monto'])
-
-            df_previo = df_flujo_kpi[df_flujo_kpi['fecha_dt'] < ini_q.normalize()]
-            ing_prev = df_previo[df_previo['tipo'] == 'Ingreso']['monto'].sum()
-            egr_prev = df_previo[df_previo['tipo'] == 'Egreso']['monto'].sum()
-            remanente_anterior = max(0.0, ing_prev - egr_prev)
+            # Remanente = saldo en débito al cierre del ciclo anterior, con la misma regla que el saldo actual.
+            remanente_anterior = max(0.0, calcular_saldo_debito(df_flujo_kpi[df_flujo_kpi['fecha_dt'] < ini_q.normalize()]))
         else:
             ini_q = hoy.replace(day=1)
             monto_nom = 0.0
@@ -471,10 +545,9 @@ with tab_kpis:
         disponible_total_ciclo = monto_nom + remanente_anterior
 
         df_ciclo_actual = df_flujo_kpi[df_flujo_kpi['fecha_dt'] >= ini_q.normalize()]
-        
-        mask_debito_ciclo = df_ciclo_actual['descripcion'].str.contains("Débito", na=False) | (~df_ciclo_actual['descripcion'].str.contains("Efectivo", na=False))
-        gastos_debito_ciclo = df_ciclo_actual[(df_ciclo_actual['tipo'] == 'Egreso') & mask_debito_ciclo]['monto'].sum()
-        gastos_efectivo_ciclo = df_ciclo_actual[(df_ciclo_actual['tipo'] == 'Egreso') & df_ciclo_actual['descripcion'].str.contains("Efectivo", na=False)]['monto'].sum()
+        es_efectivo_ciclo = mask_es_efectivo(df_ciclo_actual)
+        gastos_debito_ciclo = df_ciclo_actual[(df_ciclo_actual['tipo'] == 'Egreso') & ~es_efectivo_ciclo]['monto'].sum()
+        gastos_efectivo_ciclo = df_ciclo_actual[(df_ciclo_actual['tipo'] == 'Egreso') & es_efectivo_ciclo]['monto'].sum()
         total_gastado_ciclo = gastos_debito_ciclo + gastos_efectivo_ciclo
 
         pct_real_gastado = (total_gastado_ciclo / disponible_total_ciclo * 100) if disponible_total_ciclo > 0 else 0.0
@@ -553,12 +626,12 @@ with tab_kpis:
         pagos_tdc_filtrado = df_filtrado_grafica[mask_tdc_filtrado]['monto'].sum()
 
         # 2. Identificar Gastos en Débito Puros (excluyendo TDC)
-        mask_debito_filtrado = (df_filtrado_grafica['tipo'] == 'Egreso') & (~df_filtrado_grafica['descripcion'].str.contains("Efectivo", case=False, na=False))
+        mask_debito_filtrado = (df_filtrado_grafica['tipo'] == 'Egreso') & (~mask_es_efectivo(df_filtrado_grafica))
         gastos_debito_totales = df_filtrado_grafica[mask_debito_filtrado]['monto'].sum()
         gastos_debito_puros = max(0.0, gastos_debito_totales - pagos_tdc_filtrado)
 
         # 3. Identificar Gastos en Efectivo
-        mask_efectivo_filtrado = (df_filtrado_grafica['tipo'] == 'Egreso') & (df_filtrado_grafica['descripcion'].str.contains("Efectivo", case=False, na=False))
+        mask_efectivo_filtrado = (df_filtrado_grafica['tipo'] == 'Egreso') & (mask_es_efectivo(df_filtrado_grafica))
         gastos_efectivo_filtrado = df_filtrado_grafica[mask_efectivo_filtrado]['monto'].sum()
 
         # 4. SALDO LIBRE VINCULADO AL BANCO REAL (Sincronizado con Saldo Disponible en Débito)
@@ -635,16 +708,8 @@ with tab_flujo:
     with st.expander("➕ Registrar Movimiento de Nómina, Gastos o Retiros", expanded=False):
         tipo = st.selectbox("Tipo de Movimiento", ["Egreso", "Ingreso", "Retiro"], key="selector_tipo_movimiento")
         
-        if tipo == "Ingreso":
-            categorias_dinamicas = ["Nómina / Sueldo Quincenal", "Retiro de Inversión a Débito", "Ventas / Ingresos Extra", "Otros Ingresos"]
-        elif tipo == "Retiro":
-            categorias_dinamicas = ["Retiro de Cajero (Débito ➔ Efectivo)", "Traspaso entre Cuentas"]
-        else:
-            categorias_dinamicas = [
-                "Pago TDC (Tarjeta de Crédito)", "Aportación a Inversión (Enviado a CETES/Fintual)",
-                "Alimentación / Súper", "Vivienda / Servicios", "Transporte / Gasolina", 
-                "Salud / Gastos Médicos", "Ocio / Entretenimiento", "Suscripciones", "Otros Egresos"
-            ]
+        # "Ajuste de Efectivo" se registra desde la pestaña Billetera, no aquí.
+        categorias_dinamicas = [c for c in CATEGORIAS[tipo] if c != "Ajuste de Efectivo"]
 
         with st.form("form_finanzas", clear_on_submit=True):
             col1, col2, col3 = st.columns(3)
@@ -669,8 +734,7 @@ with tab_flujo:
     df_raw = obtener_movimientos(USER_ID)
 
     if not df_raw.empty:
-        mask_inversion = df_raw['categoria'].str.contains("inversi", case=False, na=False) | \
-                         df_raw['tipo'].str.contains("inversi", case=False, na=False)
+        mask_inversion = mask_es_inversion(df_raw)
         
         df_flujo = df_raw[~mask_inversion].copy()
         
@@ -698,16 +762,11 @@ with tab_flujo:
             fin_q = hoy_ts 
             df_q_actual = df_flujo[(df_flujo['fecha'] >= inicio_q.normalize()) & (df_flujo['fecha'] <= fin_q.normalize())]
             
-            mask_debito_global = df_flujo['descripcion'].str.contains("Débito", na=False) | (~df_flujo['descripcion'].str.contains("Efectivo", na=False))
-            ingresos_totales_historicos = df_flujo[df_flujo['tipo'] == 'Ingreso']['monto'].sum()
-            gastos_debito_historicos = df_flujo[(df_flujo['tipo'] == 'Egreso') & mask_debito_global]['monto'].sum()
-            retiros_historicos = df_flujo[df_flujo['tipo'] == 'Retiro']['monto'].sum()
-            
-            nomina_restante = ingresos_totales_historicos - gastos_debito_historicos - retiros_historicos
+            nomina_restante = calcular_saldo_debito(df_flujo)
 
-            mask_debito_q = df_q_actual['descripcion'].str.contains("Débito", na=False) | (~df_q_actual['descripcion'].str.contains("Efectivo", na=False))
+            mask_debito_q = ~mask_es_efectivo(df_q_actual)
             gastos_debito_ciclo = df_q_actual[(df_q_actual['tipo'] == 'Egreso') & mask_debito_q]['monto'].sum()
-            gastos_efectivo_ciclo = df_q_actual[(df_q_actual['tipo'] == 'Egreso') & df_q_actual['descripcion'].str.contains("Efectivo", na=False)]['monto'].sum()
+            gastos_efectivo_ciclo = df_q_actual[(df_q_actual['tipo'] == 'Egreso') & mask_es_efectivo(df_q_actual)]['monto'].sum()
 
             col_q1, col_q2, col_q3, col_q4 = st.columns(4)
             col_q1.metric("💵 Saldo Real en Débito (Acumulado)", fmt_monto(nomina_restante))
@@ -791,9 +850,9 @@ with tab_flujo:
                 
             if f_metodo != "Todos":
                 if f_metodo == "Tarjeta de Débito":
-                    df_display = df_display[df_display['descripcion'].str.contains("Débito", case=False, na=False) | (~df_display['descripcion'].str.contains("Efectivo", case=False, na=False))]
+                    df_display = df_display[~mask_es_efectivo(df_display)]
                 elif f_metodo == "Efectivo":
-                    df_display = df_display[df_display['descripcion'].str.contains("Efectivo", case=False, na=False)]
+                    df_display = df_display[mask_es_efectivo(df_display)]
 
             if f_texto:
                 df_display = df_display[
@@ -830,11 +889,22 @@ with tab_flujo:
                     col_edit1, col_edit2 = st.columns(2)
                     with col_edit1:
                         st.markdown("#### 🔄 Editar")
+                        # El tipo va fuera del formulario para que la lista de categorías se actualice al cambiarlo.
+                        # Arranca en el tipo actual del registro (antes siempre arrancaba en "Egreso").
+                        tipo_actual = str(datos_reg['tipo'])
+                        e_tipo = st.selectbox(
+                            "Tipo", TIPOS_MOVIMIENTO,
+                            index=TIPOS_MOVIMIENTO.index(tipo_actual) if tipo_actual in TIPOS_MOVIMIENTO else 0,
+                            key=f"e_tipo_flujo_{id_seleccionado}"
+                        )
+                        cats_edit = opciones_categoria(e_tipo, str(datos_reg['categoria']) if e_tipo == tipo_actual else None)
                         with st.form("form_editar_flujo"):
                             e_fecha = st.date_input("Fecha Correcta", datos_reg['fecha'].date())
-                            e_tipo = st.selectbox("Tipo", ["Egreso", "Ingreso", "Retiro", "Inversion"], index=0)
                             e_monto = st.number_input("Monto ($)", value=float(datos_reg['monto']), min_value=0.01, step=10.0, format="%.2f")
-                            e_cat = st.text_input("Categoría", value=str(datos_reg['categoria']))
+                            e_cat = st.selectbox(
+                                "Categoría", cats_edit,
+                                index=cats_edit.index(datos_reg['categoria']) if datos_reg['categoria'] in cats_edit else 0
+                            )
                             e_desc = st.text_input("Descripción", value=datos_reg['descripcion'])
                             
                             btn_actualizar = st.form_submit_button("💾 Guardar Cambios")
@@ -845,7 +915,8 @@ with tab_flujo:
 
                     with col_edit2:
                         st.markdown("#### 🗑️ Eliminar")
-                        if st.button("❌ Borrar Registro", use_container_width=True):
+                        confirmar_borrado = st.checkbox("Confirmo que quiero borrar este registro", key=f"conf_del_flujo_{id_seleccionado}")
+                        if st.button("❌ Borrar Registro", use_container_width=True, disabled=not confirmar_borrado):
                             if eliminar_movimiento(id_seleccionado, USER_ID):
                                 st.success("✅ Registro eliminado.")
                                 st.rerun()
@@ -865,8 +936,9 @@ with tab_ahorros:
         with st.form("form_inversiones", clear_on_submit=True):
             col_inv1, col_inv2, col_inv3 = st.columns(3)
             with col_inv1:
-                plataforma = st.selectbox("Plataforma / Fondo", ["Nu (Cajita)", "CETES Directo", "Finsus", "Fintual", "Mercado Pago / Fondo", "GBM / Acciones", "Fondo de Emergencia", "Otra Plataforma"])
-                monto_inv = st.number_input("Saldo Total Actual ($)", min_value=0.01, step=100.0, format="%.2f")
+                plataforma = st.selectbox("Plataforma / Fondo", PLATAFORMAS_INVERSION)
+                monto_inv = st.number_input("Monto ($)", min_value=1.0, step=100.0, format="%.2f",
+                                            help="Actualización: saldo total que ves en la app. Aportación: lo que depositaste. Retiro: lo que sacaste.")
                 tasa_anual_inv = st.number_input("Tasa Anual (%)", min_value=0.0, max_value=100.0, value=0.0, step=0.1, format="%.2f")
             with col_inv2:
                 tipo_operacion = st.selectbox("Tipo de Movimiento", ["Actualización de Saldo Total", "Aportación Directa", "Retiro Parcial/Total"])
@@ -875,7 +947,9 @@ with tab_ahorros:
                 notas_inv = st.text_input("Notas / Detalle", placeholder="Ej. Saldo al revisar la app hoy")
                 submit_inv = st.form_submit_button("💾 Guardar Inversión", use_container_width=True)
 
-            if submit_inv:
+            if submit_inv and tasa_anual_inv <= 0:
+                st.error("Indica la tasa anual de la plataforma (mayor a 0%). Si no la sabes, revisa la app de la plataforma.")
+            elif submit_inv:
                 desc_completa = f"[{plataforma} | Tasa: {tasa_anual_inv:.2f}%] {tipo_operacion}: {notas_inv}".strip()
                 categoria_inv = f"Inversión - {plataforma}"
                 
@@ -888,52 +962,24 @@ with tab_ahorros:
     df_raw = obtener_movimientos(current_user_id)
     
     if not df_raw.empty:
-        plataformas_conocidas = ["fintual", "cetes", "nu", "finsus", "mercado pago", "gbm", "emergencia"]
-        mask_inv = (
-            df_raw['categoria'].str.contains("inversi", case=False, na=False) |
-            df_raw['tipo'].str.contains("inversi", case=False, na=False) |
-            df_raw['categoria'].str.lower().str.contains('|'.join(plataformas_conocidas), na=False)
-        )
-        df_inversiones = df_raw[mask_inv].copy()
-        
-        if not df_inversiones.empty:
-            def extraer_datos_inv(row):
-                cat, desc = str(row['categoria']), str(row['descripcion'])
-                plat = cat.replace("Inversión - ", "").replace("Inversion - ", "").strip() if "Inversión - " in cat or "Inversion - " in cat else "General"
-                tasa = 0.0
-                m = re.search(r"Tasa:\s*([\d\.]+)%", desc)
-                if m:
-                    try: tasa = float(m.group(1))
-                    except: pass
-                return pd.Series([plat, tasa], index=['Plataforma', 'Tasa (%)'])
+        df_resumen_inv = calcular_portafolio(df_raw)
 
-            df_inversiones[['Plataforma', 'Tasa (%)']] = df_inversiones.apply(extraer_datos_inv, axis=1)
-            df_inversiones['fecha'] = pd.to_datetime(df_inversiones['fecha'])
-            df_inversiones = df_inversiones.sort_values(by=['Plataforma', 'fecha', 'id'])
+        if not df_resumen_inv.empty:
+            # Aviso de saldos viejos: un portafolio sin actualizar distorsiona el patrimonio neto.
+            hoy_inv = obtener_fecha_local()
+            for _, fila in df_resumen_inv.iterrows():
+                dias = (hoy_inv - fila['Última Fecha']).days
+                if dias > 30:
+                    st.warning(f"⏰ {fila['Plataforma']}: tu último saldo registrado tiene {dias} días. Actualízalo para que tu patrimonio sea real.")
 
-            resumen_filas = []
-            for plat, group in df_inversiones.groupby('Plataforma'):
-                reg = group.iloc[-1]
-                saldo_actual = reg['monto']
-                tasa_actual = reg['Tasa (%)']
-                ganancia_mensual = (saldo_actual * (tasa_actual / 100)) / 12
-
-                resumen_filas.append({
-                    "Plataforma": plat,
-                    "Saldo Actual": saldo_actual,
-                    "Tasa Anual (%)": tasa_actual,
-                    "Ganancia Est. / Mes": ganancia_mensual
-                })
-
-            df_resumen_inv = pd.DataFrame(resumen_filas)
-            
             st.dataframe(
                 df_resumen_inv,
                 column_config={
                     "Plataforma": "Fondo / Plataforma",
                     "Saldo Actual": st.column_config.NumberColumn("Saldo Actual", format="$%.2f"),
                     "Tasa Anual (%)": st.column_config.NumberColumn("Tasa Anual", format="%.2f%%"),
-                    "Ganancia Est. / Mes": st.column_config.NumberColumn("Est. Ganancia/Mes", format="$%.2f")
+                    "Ganancia Est. / Mes": st.column_config.NumberColumn("Est. Ganancia/Mes", format="$%.2f"),
+                    "Última Fecha": st.column_config.DateColumn("Último Registro", format="DD/MM/YYYY")
                 },
                 use_container_width=True,
                 hide_index=True
@@ -1116,7 +1162,7 @@ with tab_efectivo:
         total_retirado = df_raw_efectivo[mask_entradas_efectivo]['monto'].sum()
         
         mask_gastos_efectivo = (
-            df_raw_efectivo['descripcion'].str.contains("efectivo", case=False, na=False) & 
+            mask_es_efectivo(df_raw_efectivo) & (df_raw_efectivo['tipo'] == 'Egreso') & 
             (~mask_entradas_efectivo)
         )
         total_gastado_efectivo = df_raw_efectivo[mask_gastos_efectivo]['monto'].sum()
@@ -1226,7 +1272,11 @@ with tab_efectivo:
                     with st.form("form_editar_efectivo"):
                         e_monto = st.number_input("Monto ($)", value=float(row_sel_ef['monto']), min_value=0.01, step=10.0, format="%.2f")
                         e_fecha = st.date_input("Fecha", pd.to_datetime(row_sel_ef['fecha']).date())
-                        e_categoria = st.text_input("Categoría", value=str(row_sel_ef['categoria']))
+                        cats_ef = opciones_categoria(str(row_sel_ef['tipo']), str(row_sel_ef['categoria']))
+                        e_categoria = st.selectbox(
+                            "Categoría", cats_ef,
+                            index=cats_ef.index(row_sel_ef['categoria']) if row_sel_ef['categoria'] in cats_ef else 0
+                        )
                         e_desc = st.text_input("Descripción / Detalle", value=str(row_sel_ef['descripcion']))
                         
                         c_edit_save, c_edit_cancel = st.columns(2)
